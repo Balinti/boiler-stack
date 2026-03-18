@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Boiler Stack - Free HTML5 Game</title>
+<meta name="description" content="Play Boiler Stack - Swipe to slide pressurized boiler drums onto a narrow exhaust pipe before the stack collapses under heat.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#1a0a00">
+<meta property="og:title" content="Boiler Stack - Free HTML5 Game">
+<meta property="og:description" content="Tap to vent pressurized boiler drums before they blow! Survive the cascade in this hyper-casual pressure management game.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/boiler-stack/">
+<meta property="og:image" content="https://balinti.github.io/boiler-stack/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Boiler Stack">
+<meta name="twitter:description" content="Tap to vent drums before they blow!">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;background:#0d0502;display:flex;align-items:center;justify-content:center;overflow:hidden;font-family:'Courier New',monospace}
+  #wrap{position:relative;width:100%;max-width:420px;height:100%;max-height:750px}
+  canvas{display:block;width:100%;height:100%;touch-action:none;cursor:pointer}
+  #ui{position:absolute;top:0;left:0;width:100%;pointer-events:none}
+  #adzone{position:absolute;bottom:0;left:0;width:100%;text-align:center;pointer-events:none;opacity:0;transition:opacity 0.5s}
+  #adzone.show{opacity:1;pointer-events:auto}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="adzone">
+    <ins class="adsbygoogle" style="display:block;width:320px;height:50px;margin:0 auto"
+      data-ad-client="ca-pub-4099346100621490" data-ad-slot="auto" data-ad-format="banner"></ins>
+  </div>
+</div>
+<script>
+(function(){
+'use strict';
+
+// --- CANVAS SETUP ---
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const adzone = document.getElementById('adzone');
+
+let W, H, DPR;
+function resize(){
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  if(state==='playing'||state==='slowmo') buildLayout();
+}
+window.addEventListener('resize', resize);
+
+// --- CONSTANTS ---
+const DRUM_H = 64;
+const DRUM_W = 180;
+const PIPE_W = 28;
+const GAUGE_R = 22;
+const EXPLODE_THRESHOLD = 1.0;
+const CHAIN_BONUS = 0.4;
+const PERFECT_ZONE = 0.20;
+const NEAR_MISS_ZONE = 0.90;
+const NEW_DRUM_BASE_INTERVAL = 10000;
+const FEVER_THRESHOLD = 5;
+const FEVER_SLOW = 0.7;
+const FEVER_MULT = 4;
+
+// --- STATE ---
+let state = 'start';
+let drums = [];
+let score = 0;
+let bestScore = parseInt(localStorage.getItem('bs_best')||'0');
+let multiplier = 1;
+let drumCount = 0;
+let particles = [];
+let texts = [];
+let shakeFrames = 0;
+let shakeAmp = 0;
+let t = 0;
+let nextDrumTimer = 0;
+let perfectStreak = 0;
+let feverMode = false;
+let feverTimer = 0;
+let longestFever = 0;
+let feverStart = 0;
+let gameHue = 30;
+let slowMo = false;
+let slowMoTimer = 0;
+let slowMoTarget = -1;
+let retryCountdown = 0;
+let retryTimer = null;
+let challengeTarget = 0;
+let isNewBest = false;
+let prevBest = 0;
+let lastRunDrums = 0;
+let brickCache = null;
+let brickDirty = true;
+
+// Parse challenge param
+(function(){
+  const p = new URLSearchParams(location.search);
+  if(p.has('challenge')) challengeTarget = parseInt(p.get('challenge'))||0;
+})();
+
+// --- LAYOUT ---
+let pipeX, stackBottom;
+function buildLayout(){
+  pipeX = W/2;
+  stackBottom = H - 80;
+}
+
+// --- DRUM SPEED BY COUNT ---
+function getDrumSpeed(count){
+  const speeds=[0,0.8,0.8,1.0,1.2,1.4,1.6,1.8,2.0,2.2,2.4];
+  return count>=10?2.4:(speeds[count]||2.4);
+}
+
+// --- INIT GAME ---
+function initGame(){
+  drums=[];
+  particles=[];
+  texts=[];
+  score=0;
+  multiplier=1;
+  drumCount=0;
+  perfectStreak=0;
+  feverMode=false;
+  feverTimer=0;
+  longestFever=0;
+  feverStart=0;
+  shakeFrames=0;
+  slowMo=false;
+  slowMoTimer=0;
+  slowMoTarget=-1;
+  nextDrumTimer=0;
+  gameHue=30;
+  isNewBest=false;
+  prevBest=bestScore;
+  lastRunDrums=0;
+  t=0;
+  buildLayout();
+  // Start with 2 drums
+  addDrum();
+  addDrum();
+  drumCount=2;
+  adzone.classList.remove('show');
+}
+
+function addDrum(){
+  const idx=drums.length;
+  const y=stackBottom - idx*(DRUM_H+8);
+  const speed=getDrumSpeed(drums.length+1);
+  const hue=(idx*47+gameHue)%360;
+  drums.push({
+    y, pressure:Math.random()*0.15,
+    speed, locked:false, lockTimer:0,
+    exploding:false, explodeTimer:0,
+    alive:true, hue,
+    doubleSpeed:false,
+    shakeOffset:0
+  });
+  drumCount=drums.length;
+  lastRunDrums=Math.max(lastRunDrums, drumCount);
+}
+
+function repositionDrums(){
+  const alive=drums.filter(d=>d.alive);
+  alive.forEach((d,i)=>{
+    d.y=stackBottom - i*(DRUM_H+8);
+  });
+}
+
+// --- DIFFICULTY FEATURES ---
+function applyDifficultyFeatures(){
+  const n=drums.filter(d=>d.alive).length;
+  // Top 2 drums double speed at n>=8
+  const alive=drums.filter(d=>d.alive);
+  alive.forEach((d,i)=>{
+    d.doubleSpeed=(n>=8 && i>=alive.length-2);
+  });
+}
+
+// --- VENT DRUM ---
+function ventDrum(idx){
+  const d=drums[idx];
+  if(!d||!d.alive||d.exploding||d.locked) return;
+  const p=d.pressure;
+  const isPerfect=p<=PERFECT_ZONE;
+  const isNearMiss=p>=NEAR_MISS_ZONE;
+
+  let pts=10*multiplier;
+  if(isPerfect){
+    pts=20*multiplier;
+    perfectStreak++;
+    spawnText(d.y,'+PERFECT!','#4fffb0',22,true);
+    spawnRing(pipeX, d.y+DRUM_H/2, '#4fffb0');
+    spawnSteamBurst(pipeX, d.y+4, '#88ffff', 16);
+    if(!feverMode && perfectStreak>=FEVER_THRESHOLD){
+      activateFever();
+    }
+  } else {
+    perfectStreak=0;
+    if(feverMode) endFever();
+  }
+  if(isNearMiss && !isPerfect){
+    pts+=50;
+    spawnText(d.y-20,'NEAR MISS +50','#ffaa00',16,false);
+  }
+  score+=pts;
+  spawnText(d.y,'+'+pts,'#ffffff',18,false);
+  spawnSteamBurst(pipeX, d.y+DRUM_H/4, '#ccccff', 12);
+
+  d.pressure=0;
+
+  // Chain nudge at n>=9
+  const n=drums.filter(d2=>d2.alive).length;
+  if(n>=9){
+    const alive=drums.filter(d2=>d2.alive&&d2!==d);
+    alive.forEach(d2=>{ d2.pressure=Math.min(1.0, d2.pressure+0.10); });
+  }
+}
+
+function activateFever(){
+  feverMode=true;
+  feverTimer=8000;
+  feverStart=Date.now();
+  multiplier=FEVER_MULT;
+  spawnText(H/2,'FEVER MODE!','#ffd700',30,true);
+}
+function endFever(){
+  if(!feverMode) return;
+  const dur=(Date.now()-feverStart)/1000;
+  longestFever=Math.max(longestFever,dur);
+  feverMode=false;
+  feverTimer=0;
+  multiplier=1;
+  perfectStreak=0;
+}
+
+// --- EXPLODE DRUM ---
+function explodeDrum(idx){
+  const d=drums[idx];
+  if(!d||!d.alive||d.exploding) return;
+  d.exploding=true;
+  d.alive=false;
+
+  // Slow-mo replay
+  slowMo=true;
+  slowMoTimer=300;
+  slowMoTarget=idx;
+
+  shakeFrames=6; shakeAmp=8;
+  spawnDebris(pipeX, d.y+DRUM_H/2, d.hue);
+  spawnText(d.y,'BLOWN!','#ff4422',24,true);
+
+  // Chain pressure
+  const alive=drums.filter(d2=>d2.alive);
+  alive.forEach(d2=>{
+    d2.pressure=Math.min(1.0, d2.pressure+CHAIN_BONUS);
+    d2.shakeOffset=6;
+  });
+
+  // Check game over after chain
+  setTimeout(()=>{
+    repositionDrums();
+    if(drums.filter(d2=>d2.alive).length===0){
+      triggerGameOver();
+    }
+  }, 400);
+}
+
+function triggerGameOver(){
+  if(state==='gameover') return;
+  state='gameover';
+  slowMo=false;
+  if(score>bestScore){
+    isNewBest=true;
+    bestScore=score;
+    localStorage.setItem('bs_best',bestScore);
+  }
+  adzone.classList.add('show');
+  try{(adsbygoogle=window.adsbygoogle||[]).push({});}catch(e){}
+  // Auto-retry countdown
+  retryCountdown=3;
+  clearInterval(retryTimer);
+  retryTimer=setInterval(()=>{
+    retryCountdown--;
+    if(retryCountdown<=0){
+      clearInterval(retryTimer);
+      startGame();
+    }
+  },1000);
+}
+
+function startGame(){
+  clearInterval(retryTimer);
+  state='playing';
+  initGame();
+}
+
+// --- PARTICLES ---
+function spawnSteamBurst(x,y,col,n){
+  for(let i=0;i<n;i++){
+    const a=Math.PI+Math.random()*Math.PI; // arc upward
+    const spd=1+Math.random()*3;
+    particles.push({x,y,vx:Math.cos(a)*spd,vy:Math.sin(a)*spd-2,life:1,col,r:2+Math.random()*2,type:'steam'});
+  }
+}
+function spawnDebris(x,y,hue){
+  for(let i=0;i<22;i++){
+    const a=Math.random()*Math.PI*2;
+    const spd=2+Math.random()*5;
+    particles.push({x,y,vx:Math.cos(a)*spd,vy:Math.sin(a)*spd-3,life:1,col:`hsl(${hue},70%,55%)`,r:3+Math.random()*5,type:'debris'});
+  }
+}
+function spawnText(y,txt,col,size,big){
+  texts.push({x:pipeX,y,txt,col,size,life:1,vy:-1.2-(big?0.5:0),big});
+}
+function spawnRing(x,y,col){
+  particles.push({x,y,r:0,maxR:80,life:1,col,type:'ring'});
+}
+
+// --- DRAWING ---
+function drawBricks(){
+  if(brickDirty||!brickCache){
+    const bc=document.createElement('canvas');
+    bc.width=Math.ceil(W); bc.height=Math.ceil(H);
+    const bx=bc.getContext('2d');
+    bx.fillStyle='#110704';
+    bx.fillRect(0,0,W,H);
+    bx.globalAlpha=0.07;
+    bx.fillStyle='#aa6633';
+    const bw=40,bh=20;
+    for(let row=0;row*bh<H;row++){
+      const offset=(row%2)*20;
+      for(let col=-1;col*bw<W+bw;col++){
+        const bx2=col*bw+offset,by2=row*bh;
+        bx.fillRect(bx2+1,by2+1,bw-2,bh-2);
+      }
+    }
+    brickCache=bc;
+    brickDirty=false;
+  }
+  ctx.drawImage(brickCache,0,0);
+}
+
+function drawLamps(){
+  const flicker1=0.35+Math.sin(t*0.0023)*0.04;
+  const flicker2=0.35+Math.sin(t*0.0031+1.2)*0.04;
+  [[50,50,flicker1],[W-50,50,flicker2]].forEach(([lx,ly,alpha])=>{
+    const g=ctx.createRadialGradient(lx,ly,0,lx,ly,90);
+    g.addColorStop(0,`rgba(255,180,60,${alpha})`);
+    g.addColorStop(0.5,`rgba(200,120,20,${alpha*0.4})`);
+    g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=g;
+    ctx.beginPath();ctx.arc(lx,ly,90,0,Math.PI*2);ctx.fill();
+    // lamp body
+    ctx.fillStyle='#443322';
+    ctx.fillRect(lx-6,ly-18,12,24);
+    ctx.beginPath();ctx.arc(lx,ly-18,8,0,Math.PI*2);
+    ctx.fillStyle='#ffcc44';ctx.fill();
+  });
+}
+
+function drawPipe(){
+  // Main pipe column
+  const px=pipeX-PIPE_W/2;
+  const grad=ctx.createLinearGradient(px,0,px+PIPE_W,0);
+  grad.addColorStop(0,'#2a1a0a');
+  grad.addColorStop(0.3,'#5a3a1a');
+  grad.addColorStop(0.7,'#3a2a10');
+  grad.addColorStop(1,'#1a0a00');
+  ctx.fillStyle=grad;
+  ctx.fillRect(px,0,PIPE_W,H);
+  // Rivets
+  ctx.fillStyle='#7a5a30';
+  for(let ry=30;ry<H;ry+=40){
+    ctx.beginPath();ctx.arc(px+3,ry,3,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.arc(px+PIPE_W-3,ry,3,0,Math.PI*2);ctx.fill();
+  }
+  // Pipe shine
+  ctx.fillStyle='rgba(255,200,100,0.06)';
+  ctx.fillRect(px+4,0,4,H);
+}
+
+function getPressureColor(p){
+  if(p<0.5) return `hsl(${120-p*2*75},80%,50%)`;
+  if(p<0.8) return `hsl(${45-(p-0.5)*3*45},90%,55%)`;
+  if(p<0.95) return `hsl(0,90%,${50+(p-0.8)*150}%)`;
+  return `hsl(0,10%,${80+(p-0.95)*400}%)`;
+}
+
+function drawDrum(d,i){
+  if(!d.alive) return;
+  const x=pipeX-DRUM_W/2+d.shakeOffset;
+  const y=d.y+d.shakeOffset*0.5;
+
+  const p=d.pressure;
+  const pcol=getPressureColor(p);
+
+  // Drum body
+  const bodyGrad=ctx.createLinearGradient(x,y,x+DRUM_W,y+DRUM_H);
+  bodyGrad.addColorStop(0,'#3a2a18');
+  bodyGrad.addColorStop(0.5,'#2a1a0a');
+  bodyGrad.addColorStop(1,'#1a0c04');
+  ctx.fillStyle=bodyGrad;
+  roundRect(ctx,x,y,DRUM_W,DRUM_H,10);
+  ctx.fill();
+
+  // Pressure glow outline
+  ctx.strokeStyle=pcol;
+  ctx.lineWidth=2.5+(p>0.8?p*3:0);
+  ctx.globalAlpha=0.6+p*0.4;
+  roundRect(ctx,x,y,DRUM_W,DRUM_H,10);
+  ctx.stroke();
+  ctx.globalAlpha=1;
+
+  // Rivets on drum
+  ctx.fillStyle='#6a4a28';
+  [[x+12,y+12],[x+DRUM_W-12,y+12],[x+12,y+DRUM_H-12],[x+DRUM_W-12,y+DRUM_H-12]].forEach(([rx,ry])=>{
+    ctx.beginPath();ctx.arc(rx,ry,4,0,Math.PI*2);ctx.fill();
+  });
+
+  // Gauge face (circle)
+  const gx=x+DRUM_W/2, gy=y+DRUM_H/2;
+  ctx.fillStyle='#0d0806';
+  ctx.beginPath();ctx.arc(gx,gy,GAUGE_R,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#5a3a18';ctx.lineWidth=2;
+  ctx.beginPath();ctx.arc(gx,gy,GAUGE_R,0,Math.PI*2);ctx.stroke();
+
+  // Gauge zones (arc segments)
+  const startAngle=Math.PI*0.75;
+  const totalAngle=Math.PI*1.5;
+  // Green zone (0-50%)
+  ctx.strokeStyle='#00aa44';ctx.lineWidth=4;
+  ctx.beginPath();ctx.arc(gx,gy,GAUGE_R-5,startAngle,startAngle+totalAngle*0.5);ctx.stroke();
+  // Yellow zone (50-80%)
+  ctx.strokeStyle='#ffaa00';ctx.lineWidth=4;
+  ctx.beginPath();ctx.arc(gx,gy,GAUGE_R-5,startAngle+totalAngle*0.5,startAngle+totalAngle*0.8);ctx.stroke();
+  // Red zone (80-100%)
+  ctx.strokeStyle='#ff2200';ctx.lineWidth=4;
+  ctx.beginPath();ctx.arc(gx,gy,GAUGE_R-5,startAngle+totalAngle*0.8,startAngle+totalAngle);ctx.stroke();
+
+  // Needle
+  const needleAngle=startAngle+p*totalAngle;
+  const nx2=gx+Math.cos(needleAngle)*(GAUGE_R-8);
+  const ny2=gy+Math.sin(needleAngle)*(GAUGE_R-8);
+  ctx.strokeStyle='#ffffff';
+  ctx.lineWidth=2.5;
+  ctx.shadowColor='#ffffff';ctx.shadowBlur=6;
+  ctx.beginPath();ctx.moveTo(gx,gy);ctx.lineTo(nx2,ny2);ctx.stroke();
+  ctx.shadowBlur=0;
+
+  // Center dot
+  ctx.fillStyle='#ffffff';
+  ctx.beginPath();ctx.arc(gx,gy,3,0,Math.PI*2);ctx.fill();
+
+  // PERFECT VENT zone indicator (faint green arc at start)
+  ctx.strokeStyle='rgba(0,255,120,0.3)';ctx.lineWidth=3;
+  ctx.beginPath();ctx.arc(gx,gy,GAUGE_R-5,startAngle,startAngle+totalAngle*PERFECT_ZONE);ctx.stroke();
+
+  // Lock indicator
+  if(d.locked){
+    ctx.fillStyle='rgba(255,80,20,0.4)';
+    roundRect(ctx,x,y,DRUM_W,DRUM_H,10);
+    ctx.fill();
+    ctx.fillStyle='#ff5014';
+    ctx.font='bold 14px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('LOCKED',gx,gy-GAUGE_R-5);
+  }
+
+  // Pressure label
+  ctx.fillStyle=pcol;
+  ctx.font='bold 10px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText(Math.floor(p*100)+'%',gx,y+DRUM_H-6);
+
+  // Drum number
+  ctx.fillStyle='rgba(255,255,255,0.3)';
+  ctx.font='10px Courier New';
+  ctx.textAlign='left';
+  ctx.fillText('#'+(i+1),x+6,y+14);
+
+  // Fever outline pulse
+  if(feverMode){
+    const pulse=0.5+0.5*Math.sin(t*0.01);
+    ctx.strokeStyle=`rgba(255,215,0,${pulse})`;
+    ctx.lineWidth=3;
+    roundRect(ctx,x-2,y-2,DRUM_W+4,DRUM_H+4,12);
+    ctx.stroke();
+  }
+
+  // Vent steam if fever
+  if(feverMode && Math.random()<0.05){
+    spawnSteamBurst(x+DRUM_W/2, y+4, '#ffffaa', 3);
+  }
+}
+
+function drawParticles(){
+  particles.forEach(p=>{
+    if(p.type==='ring'){
+      ctx.strokeStyle=p.col;
+      ctx.lineWidth=2;
+      ctx.globalAlpha=p.life;
+      ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.stroke();
+      ctx.globalAlpha=1;
+    } else {
+      ctx.fillStyle=p.col;
+      ctx.globalAlpha=p.life;
+      ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fill();
+      ctx.globalAlpha=1;
+    }
+  });
+}
+
+function drawTexts(){
+  texts.forEach(tx=>{
+    ctx.globalAlpha=tx.life;
+    ctx.fillStyle=tx.col;
+    ctx.font=`bold ${tx.size}px Courier New`;
+    ctx.textAlign='center';
+    ctx.shadowColor=tx.col;ctx.shadowBlur=8;
+    ctx.fillText(tx.txt,tx.x,tx.y);
+    ctx.shadowBlur=0;
+    ctx.globalAlpha=1;
+  });
+}
+
+function drawHUD(){
+  // Score
+  ctx.fillStyle='#ffffff';
+  ctx.font='bold 32px Courier New';
+  ctx.textAlign='center';
+  ctx.shadowColor='rgba(255,255,255,0.4)';ctx.shadowBlur=10;
+  ctx.fillText(score, W/2, 44);
+  ctx.shadowBlur=0;
+
+  // Multiplier badge
+  const mCol=feverMode?'#ffd700':multiplier>=2?'#ff8800':'#888888';
+  ctx.fillStyle=mCol;
+  ctx.font='bold 16px Courier New';
+  ctx.textAlign='left';
+  ctx.fillText('×'+multiplier, 14, 44);
+
+  // Stack count
+  ctx.fillStyle='#aaaaaa';
+  ctx.font='bold 14px Courier New';
+  ctx.textAlign='right';
+  const aliveCnt=drums.filter(d=>d.alive).length;
+  ctx.fillText('STACK: '+aliveCnt, W-14, 44);
+
+  // Perfect streak
+  if(perfectStreak>0){
+    ctx.fillStyle='#4fffb0';
+    ctx.font='bold 12px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('STREAK: '+perfectStreak, W/2, 62);
+  }
+
+  // Fever bar
+  if(feverMode&&feverTimer>0){
+    const fw=(W-40)*(feverTimer/8000);
+    ctx.fillStyle='rgba(255,215,0,0.3)';
+    ctx.fillRect(20,68,W-40,6);
+    ctx.fillStyle='#ffd700';
+    ctx.fillRect(20,68,fw,6);
+    ctx.fillStyle='#ffd700';
+    ctx.font='bold 10px Courier New';
+    ctx.textAlign='left';
+    ctx.fillText('FEVER',20,80);
+  }
+
+  // Challenge indicator
+  if(challengeTarget>0 && score<challengeTarget){
+    ctx.fillStyle='rgba(255,150,0,0.8)';
+    ctx.font='bold 12px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('CHALLENGE: '+challengeTarget+' pts', W/2, H-100);
+  }
+}
+
+function drawStartScreen(){
+  // Background
+  drawBricks();
+  drawLamps();
+  drawPipe();
+
+  // Title panel
+  const panW=320, panH=380;
+  const panX=(W-panW)/2, panY=(H-panH)/2-20;
+  ctx.fillStyle='rgba(10,5,2,0.9)';
+  roundRect(ctx,panX,panY,panW,panH,16);ctx.fill();
+  ctx.strokeStyle='#5a3a18';ctx.lineWidth=2;
+  roundRect(ctx,panX,panY,panW,panH,16);ctx.stroke();
+
+  // Steam decoration
+  for(let i=0;i<3;i++){
+    const sx=panX+60+i*80;
+    const sy=panY+20;
+    const phs=t*0.003+i*1.2;
+    const alpha=0.3+0.2*Math.sin(phs);
+    ctx.fillStyle=`rgba(200,200,255,${alpha})`;
+    ctx.beginPath();ctx.arc(sx,sy+Math.sin(phs)*8,8,0,Math.PI*2);ctx.fill();
+  }
+
+  // PRESSURE BREAK title
+  ctx.fillStyle='#ff6622';
+  ctx.font='bold 13px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('BOILER STACK PRESENTS', W/2, panY+50);
+
+  ctx.fillStyle='#ffcc44';
+  ctx.font='bold 36px Courier New';
+  ctx.textAlign='center';
+  ctx.shadowColor='#ff4400';ctx.shadowBlur=20;
+  ctx.fillText('PRESSURE', W/2, panY+95);
+  ctx.fillText('BREAK', W/2, panY+133);
+  ctx.shadowBlur=0;
+
+  // Divider
+  ctx.strokeStyle='#5a3a18';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(panX+20,panY+150);ctx.lineTo(panX+panW-20,panY+150);ctx.stroke();
+
+  // Instructions
+  ctx.fillStyle='#ccaa88';
+  ctx.font='13px Courier New';
+  ctx.textAlign='center';
+  const lines=['TAP DRUMS TO VENT PRESSURE','BEFORE THEY BLOW!','','PERFECT VENT = DOUBLE SCORE','5 PERFECTS = FEVER MODE ×4','','EXPLOSIONS CHAIN TO NEIGHBORS'];
+  lines.forEach((l,i)=>{
+    ctx.fillStyle=i===0?'#ffffff':i===3?'#4fffb0':i===4?'#ffd700':i===6?'#ff8844':'#ccaa88';
+    ctx.fillText(l, W/2, panY+175+i*19);
+  });
+
+  // Tap to start (pulsing)
+  const pulse=0.7+0.3*Math.sin(t*0.006);
+  ctx.globalAlpha=pulse;
+  ctx.fillStyle='#ffffff';
+  ctx.font='bold 18px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('▶  TAP TO START  ◀', W/2, panY+panH-30);
+  ctx.globalAlpha=1;
+
+  // Best score
+  if(bestScore>0){
+    ctx.fillStyle='#888888';
+    ctx.font='12px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('BEST: '+bestScore, W/2, panY+panH-10);
+  }
+
+  if(challengeTarget>0){
+    ctx.fillStyle='#ffaa44';
+    ctx.font='bold 13px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('CHALLENGE: BEAT '+challengeTarget+' pts!', W/2, H-30);
+  }
+}
+
+function drawGameOver(){
+  drawBricks();
+  drawLamps();
+  drawPipe();
+  drawParticles();
+
+  // Dark overlay
+  ctx.fillStyle='rgba(5,2,0,0.82)';
+  ctx.fillRect(0,0,W,H);
+
+  const panW=330, panH=420;
+  const panX=(W-panW)/2, panY=(H-panH)/2-10;
+  ctx.fillStyle='rgba(15,7,2,0.97)';
+  roundRect(ctx,panX,panY,panW,panH,16);ctx.fill();
+  ctx.strokeStyle='#8a4a18';ctx.lineWidth=2;
+  roundRect(ctx,panX,panY,panW,panH,16);ctx.stroke();
+
+  // GAME OVER
+  ctx.fillStyle='#ff3300';
+  ctx.font='bold 28px Courier New';
+  ctx.textAlign='center';
+  ctx.shadowColor='#ff0000';ctx.shadowBlur=15;
+  ctx.fillText('BLOWN!', W/2, panY+52);
+  ctx.shadowBlur=0;
+
+  ctx.fillStyle='rgba(255,100,50,0.5)';
+  ctx.font='13px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('STACK COLLAPSED', W/2, panY+72);
+
+  // Score
+  ctx.fillStyle='#ffffff';
+  ctx.font='bold 52px Courier New';
+  ctx.textAlign='center';
+  ctx.shadowColor='rgba(255,255,255,0.3)';ctx.shadowBlur=8;
+  ctx.fillText(score, W/2, panY+135);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#aaaaaa';
+  ctx.font='12px Courier New';
+  ctx.fillText('SCORE', W/2, panY+152);
+
+  // Best score
+  if(isNewBest){
+    ctx.fillStyle='#4fffb0';
+    ctx.font='bold 16px Courier New';
+    ctx.textAlign='center';
+    ctx.shadowColor='#4fffb0';ctx.shadowBlur=10;
+    ctx.fillText('★ NEW BEST! ★', W/2, panY+180);
+    ctx.shadowBlur=0;
+  } else {
+    ctx.fillStyle='#ffaa44';
+    ctx.font='14px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('BEST: '+bestScore+' — SO CLOSE', W/2, panY+180);
+  }
+
+  // Stats
+  ctx.fillStyle='#888888';
+  ctx.font='12px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('DRUMS: '+lastRunDrums+'   FEVER: '+longestFever.toFixed(1)+'s', W/2, panY+205);
+
+  // VENT AGAIN button
+  const btnY=panY+230;
+  const btnH=54;
+  ctx.fillStyle='#cc3300';
+  roundRect(ctx,panX+20,btnY,panW-40,btnH,10);ctx.fill();
+  ctx.strokeStyle='#ff5522';ctx.lineWidth=2;
+  roundRect(ctx,panX+20,btnY,panW-40,btnH,10);ctx.stroke();
+  ctx.fillStyle='#ffffff';
+  ctx.font='bold 20px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('VENT AGAIN', W/2, btnY+34);
+
+  // Auto-retry countdown
+  ctx.fillStyle='rgba(255,255,255,0.4)';
+  ctx.font='11px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('AUTO-RETRY IN '+retryCountdown+'s...', W/2, btnY+btnH+18);
+
+  // Share button
+  if(score>=50){
+    const sbtnY=btnY+btnH+30;
+    ctx.fillStyle='rgba(50,30,10,0.8)';
+    roundRect(ctx,panX+60,sbtnY,panW-120,36,8);ctx.fill();
+    ctx.strokeStyle='#6a4a28';ctx.lineWidth=1.5;
+    roundRect(ctx,panX+60,sbtnY,panW-120,36,8);ctx.stroke();
+    ctx.fillStyle='#ffcc66';
+    ctx.font='bold 14px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText('⬆ SHARE SCORE', W/2, sbtnY+23);
+  }
+
+  // Challenge target
+  if(challengeTarget>0){
+    const won=score>challengeTarget;
+    ctx.fillStyle=won?'#4fffb0':'#ff8844';
+    ctx.font='bold 13px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText(won?'CHALLENGE BEATEN! ✓':'CHALLENGE: '+challengeTarget+' pts — '+(score<challengeTarget?score+' / '+challengeTarget:'DONE'), W/2, panY+panH-12);
+  }
+}
+
+// Helper: roundRect path
+function roundRect(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.lineTo(x+w-r,y);
+  ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r);
+  ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h);
+  ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r);
+  ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+}
+
+// --- HIT TEST ---
+function hitTestDrum(px,py){
+  const alive=drums.filter(d=>d.alive);
+  for(let i=0;i<alive.length;i++){
+    const d=alive[i];
+    const dx=pipeX-DRUM_W/2;
+    const dy=d.y;
+    if(px>=dx&&px<=dx+DRUM_W&&py>=dy&&py<=dy+DRUM_H){
+      return drums.indexOf(d);
+    }
+  }
+  return -1;
+}
+
+// --- SHARE ---
+function doShare(){
+  const url=location.origin+location.pathname+'?challenge='+score;
+  const text=`I survived ${lastRunDrums} drums in PRESSURE BREAK! 🔥 Can you beat ${score} pts? ${url}`;
+  if(navigator.share){
+    navigator.share({title:'Pressure Break',text,url}).catch(()=>{});
+  } else {
+    navigator.clipboard&&navigator.clipboard.writeText(text).then(()=>{
+      spawnText(H/2,'COPIED!','#4fffb0',18,false);
+    });
+  }
+}
+
+// --- INPUT ---
+canvas.addEventListener('pointerdown', e=>{
+  e.preventDefault();
+  const rect=canvas.getBoundingClientRect();
+  const sx=(e.clientX-rect.left);
+  const sy=(e.clientY-rect.top);
+
+  if(state==='start'){
+    startGame(); return;
+  }
+  if(state==='gameover'){
+    // Check share button
+    const panW=330,panH=420;
+    const panX=(W-panW)/2,panY=(H-panH)/2-10;
+    const btnY=panY+230,btnH=54;
+    const sbtnY=btnY+btnH+30;
+    if(score>=50&&sy>=sbtnY&&sy<=sbtnY+36&&sx>=panX+60&&sx<=panX+60+panW-120){
+      doShare(); return;
+    }
+    // Tap anywhere = retry
+    clearInterval(retryTimer);
+    startGame(); return;
+  }
+  if(state==='playing'||state==='slowmo'){
+    const idx=hitTestDrum(sx,sy);
+    if(idx>=0) ventDrum(idx);
+  }
+},{passive:false});
+
+document.addEventListener('keydown',e=>{
+  if(e.code==='Space'||e.code==='Enter'){
+    e.preventDefault();
+    if(state==='start'){startGame();return;}
+    if(state==='gameover'){clearInterval(retryTimer);startGame();return;}
+  }
+});
+
+// --- GAME LOOP ---
+let lastTime=0;
+function loop(ts){
+  requestAnimationFrame(loop);
+  const raw=(ts-lastTime);
+  lastTime=ts;
+  const dtRaw=Math.min(raw,50);
+  const dt=slowMo?dtRaw*0.2:dtRaw;
+  t+=dtRaw;
+
+  if(state==='start'){
+    resize();
+    drawStartScreen();
+    return;
+  }
+
+  // Slow-mo timer
+  if(slowMo){
+    slowMoTimer-=dtRaw;
+    if(slowMoTimer<=0){
+      slowMo=false;
+      slowMoTarget=-1;
+    }
+  }
+
+  // Fever timer
+  if(feverMode){
+    feverTimer-=dtRaw;
+    if(feverTimer<=0) endFever();
+  }
+
+  // Update drums
+  if(state==='playing'||state==='slowmo'){
+    const n=drums.filter(d=>d.alive).length;
+    const baseSpeed=getDrumSpeed(n);
+
+    drums.forEach((d,i)=>{
+      if(!d.alive) return;
+      // Lock timer
+      if(d.locked){
+        d.lockTimer-=dt;
+        if(d.lockTimer<=0){d.locked=false;d.lockTimer=0;}
+        return;
+      }
+      // Pressure increase
+      let spd=d.speed*(d.doubleSpeed?2:1);
+      if(feverMode) spd*=FEVER_SLOW;
+      d.pressure+=spd*dt*0.00012;
+      if(d.shakeOffset>0){d.shakeOffset-=0.5;if(d.shakeOffset<0)d.shakeOffset=0;}
+      // Blow?
+      if(d.pressure>=EXPLODE_THRESHOLD){
+        d.pressure=1.0;
+        explodeDrum(i);
+      }
+    });
+
+    // Difficulty features
+    applyDifficultyFeatures();
+
+    // Random pressure spike at n>=5 (every 8s)
+    if(n>=5){
+      if(!window._spikeTimer) window._spikeTimer=0;
+      window._spikeTimer+=dt;
+      if(window._spikeTimer>8000){
+        window._spikeTimer=0;
+        const alive=drums.filter(d=>d.alive);
+        if(alive.length>0){
+          const tgt=alive[Math.floor(Math.random()*alive.length)];
+          tgt.pressure=Math.min(1.0,tgt.pressure+0.25);
+          spawnText(tgt.y,'PRESSURE SPIKE!','#ff4400',14,false);
+        }
+      }
+    }
+
+    // Random lock at n>=7
+    if(n>=7){
+      if(!window._lockTimer) window._lockTimer=0;
+      window._lockTimer+=dt;
+      if(window._lockTimer>12000){
+        window._lockTimer=0;
+        const alive=drums.filter(d=>d.alive&&!d.locked);
+        if(alive.length>1){
+          const tgt=alive[Math.floor(Math.random()*alive.length)];
+          tgt.locked=true; tgt.lockTimer=3000;
+          spawnText(tgt.y,'LOCKED!','#ff5500',16,false);
+        }
+      }
+    }
+
+    // New drum every 10s (or 7s at n>=10)
+    nextDrumTimer+=dt;
+    const interval=n>=10?7000:NEW_DRUM_BASE_INTERVAL;
+    if(nextDrumTimer>=interval){
+      nextDrumTimer=0;
+      addDrum();
+      repositionDrums();
+      applyDifficultyFeatures();
+      spawnText(H/2-50,'NEW DRUM!','#ffaa44',18,true);
+    }
+  }
+
+  // Update particles
+  particles.forEach(p=>{
+    if(p.type==='ring'){
+      p.r+=3; p.life-=0.04;
+    } else {
+      p.x+=p.vx; p.y+=p.vy;
+      p.vy+=0.15; // gravity
+      p.life-=0.025;
+    }
+  });
+  particles=particles.filter(p=>p.life>0);
+
+  // Update floating texts
+  texts.forEach(tx=>{tx.y+=tx.vy;tx.life-=0.02;});
+  texts=texts.filter(tx=>tx.life>0);
+
+  // Screen shake
+  let sx2=0,sy2=0;
+  if(shakeFrames>0){
+    sx2=(Math.random()-0.5)*shakeAmp*2;
+    sy2=(Math.random()-0.5)*shakeAmp*2;
+    shakeFrames--;
+  }
+
+  // Draw
+  ctx.save();
+  if(sx2||sy2) ctx.translate(sx2,sy2);
+
+  // Fever background hue shift
+  if(feverMode){
+    const fhue=(t*0.02)%360;
+    ctx.fillStyle=`hsl(${fhue},40%,4%)`;
+    ctx.fillRect(-20,-20,W+40,H+40);
+    drawLamps();
+  } else {
+    drawBricks();
+    drawLamps();
+  }
+
+  drawPipe();
+
+  // Ghost challenge line
+  if(challengeTarget>0&&state==='playing'){
+    ctx.strokeStyle='rgba(255,150,0,0.3)';
+    ctx.lineWidth=1;
+    ctx.setLineDash([5,5]);
+    ctx.beginPath();ctx.moveTo(0,stackBottom-challengeTarget*0.01);ctx.lineTo(W,stackBottom-challengeTarget*0.01);ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  drums.forEach((d,i)=>drawDrum(d,i));
+  drawParticles();
+  drawTexts();
+
+  if(state==='playing'||state==='slowmo') drawHUD();
+
+  // Slow-mo vignette
+  if(slowMo){
+    ctx.fillStyle='rgba(150,0,0,0.25)';
+    ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle='rgba(200,0,0,0.6)';
+    ctx.lineWidth=8;
+    ctx.strokeRect(0,0,W,H);
+  }
+
+  ctx.restore();
+
+  if(state==='gameover') drawGameOver();
+}
+
+// Init
+resize();
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
